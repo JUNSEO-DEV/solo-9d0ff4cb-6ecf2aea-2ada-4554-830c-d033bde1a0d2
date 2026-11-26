@@ -17,6 +17,23 @@
       <div class="top-actions">
         <div id="loop-free-badge" class="badge badge-ok" data-testid="loop-free-badge">检测中</div>
         <div class="clock" data-testid="clock">演练时刻 0.0 s</div>
+        {% set sched = initial_state.scheduler | default({}) %}
+        {% if sched.get('running', true) == false %}
+          {% set sched_mode = 'off' %}{% set sched_label = '后台调度器未运行' %}
+        {% elif initial_state.pending_command_count | default(0) > 0 %}
+          {% set sched_mode = 'waiting' %}{% set sched_label = '等待最早命令到期' %}
+        {% else %}
+          {% set sched_mode = 'idle' %}{% set sched_label = '空闲 · 已停止周期检查' %}
+        {% endif %}
+        <div class="scheduler-status" id="scheduler-status" data-testid="scheduler-status" data-mode="{{ sched_mode }}"
+             title="后台线程不再每 50ms 轮询：无待执行命令时挂起，直到最早命令到期；新下发更早到期的命令会提前唤醒。">
+          <span class="scheduler-mode" id="scheduler-mode" data-testid="scheduler-mode">{{ sched_label }}</span>
+          <span class="scheduler-count-line">
+            本轮后台到期检查次数：
+            <b class="scheduler-check-count" id="scheduler-check-count" data-testid="scheduler-check-count"><span id="background-check-count" data-testid="background-check-count"><span id="check-count" data-testid="check-count">{{ initial_state.scheduler_check_count }}</span></span></b>
+            次
+          </span>
+        </div>
         <button id="reset-btn" class="btn" type="button" data-testid="reset-button">重置演练</button>
       </div>
     </header>

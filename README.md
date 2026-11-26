@@ -92,13 +92,13 @@ L41│                       │L23
 7. **健康链路不做额外切换**：协调器只处理与目标态不一致且需要倒换的边，不会阻塞本来就在正常转发、且不是新备用角色的健康链路。
 8. **广播探测**：从所选交换机开始，只沿当时 `forwarding` 链路做 BFS，返回抵达顺序、未抵达交换机、逐交换机路径和经过链路。BFS 的 visited 集合也是额外防死循环保护。
 
-页面每 750 ms 拉取一次状态，每 250 ms 本地刷新倒计时；后台调度线程每 50 ms 处理一次到期命令。
+页面每 750 ms 拉取一次状态，每 250 ms 本地刷新倒计时。后台调度线程**不再每 50 ms 轮询**：它在条件变量上睡眠到“最早的待执行命令”的原定到期时刻；队列为空时无限期挂起（页面顶部显示“空闲 · 已停止周期检查”），因此空闲时“本轮后台到期检查次数”不会增长。等待期间若下发了到期更早的命令，`_issue_command_locked` 会唤醒调度线程提前重算睡眠时间；已下发命令的 `execute_at_clock_ms` 不变。每次重置都会令一个递增的调度代次（generation）加一并清零检查计数，旧唤醒在同一把引擎锁内被代次校验丢弃，不会执行旧命令或写入旧结果。调度线程是 waitress/WSGI 进程内的 daemon 线程，与浏览器连接无关：关掉所有网页后，到期命令以及执行后由协调器新下发的后续命令仍会按时执行。
 
 ## HTTP API 摘要
 
 | 方法与路径 | 说明 |
 |---|---|
-| `GET /api/state` | 完整快照：交换机、链路、命令、事件、最近探测、拓扑无环检查 |
+| `GET /api/state` | 完整快照：交换机、链路、命令、事件、最近探测、拓扑无环检查、`scheduler_check_count`（本轮后台到期检查次数，另有 `check_count`/`background_check_count` 别名）与 `scheduler`（`running`/`idle`/`wait_mode`/`next_due_in_ms`/`generation`） |
 | `POST /api/reset` | 重置为默认无环状态 |
 | `POST /api/links/<id>/unplug` | 立即拔线并停止转发 |
 | `POST /api/links/<id>/plug` | 插回，先进入 `blocked` |
@@ -131,24 +131,16 @@ curl -X POST http://127.0.0.1:5000/api/broadcast \
 
 ## 自测结果
 
-已在交付前执行：
+已在交付前执行（沙箱无 Docker CLI/daemon、进程无 capabilities 且禁止 user namespace，故 `docker compose up --build` 无法在此环境实际启动；已用镜像的同一条启动命令 `waitress-serve --host=0.0.0.0 --port=5000 wsgi:app` 在本地等价验证，并解析校验 `docker-compose.yml` / `Dockerfile`）：
 
-- `python3 -m pytest -q /workspace/tests`：**12 passed**。
-  - 初始态备用阻塞、广播可达全部；
-  - 拔线立即分区、备用按原定时限开通；
-  - 修复后先阻塞备用、再开通原线并切回；
-  - 在首次开通延时内插回，已下发备用开通命令仍按原时刻生效，随后切回；
-  - 在切回阻塞延时内再次拔线/插回，原阻塞命令时刻不变并按时执行，之后重新收敛；
-  - 修改延时不重排旧命令；
-  - 500 步随机拔插、改延时、改备用和探测的性质测试，始终满足转发图无环且广播 BFS 可达集合等于实际连通分量；
-  - Flask test client 页面、API、零延时同步倒换和参数校验。
-- `python scripts/smoke_live.py`：对真实运行的 HTTP 服务通过，覆盖“倒换等待中插回 → 备用按时开通 → 切回阻塞等待中再次拔插 → 原阻塞命令按时执行 → 修复后切回 L23、L41 阻塞、广播达四台”。
-- 用 `waitress` 模块在临时端口启动 WSGI 入口并再次运行同一 smoke 脚本：**LIVE SMOKE PASS**。
-- 用 jsdom 加载真实页面并模拟点击：四张链路卡、四个 SVG 交换机、拔线后立即 Down、备用待生效提示、选择 S2 探测并显示 S3/S4 不可达、无环徽标均通过。
-- `node --check app/static/app.js` 和 Python 编译检查通过。
-- `docker-compose.yml` 已用 YAML 解析检查。
-
-当前沙箱没有安装 Docker CLI/daemon，也没有 podman/buildah，因此未能在这里实际执行 `docker compose up --build`；Dockerfile 按标准 `python:3.12-slim + pip install requirements + waitress wsgi:app` 编写，WSGI 启动路径已用 waitress 等价验证。
+- `python3 -m pytest -q /workspace/tests`：**21 passed**。
+  - 原有 12 项全部保持通过：初始态备用阻塞、广播可达全部；拔线立即分区、备用按原定时限开通；修复后先阻塞备用、再开通原线并切回；在首次开通延时内插回，已下发备用开通命令仍按原时刻生效，随后切回；在切回阻塞延时内再次拔线/插回，原阻塞命令时刻不变并按时执行，之后重新收敛；修改延时不重排旧命令；500 步随机性质测试始终无环且 BFS 可达集合等于实际连通分量；Flask test client 页面、API、零延时同步倒换和参数校验。
+  - 新增 `tests/test_scheduler_runtime.py` 9 项真实时钟/真实线程测试：空闲队列挂起且计数不增长；计数只在真正到期扫描时 +1（下发命令的重算唤醒不计数、到期前保持 0、单个到期批次后恰为 1）；完全不轮询时后台按时执行；更早命令提前唤醒且长命令原定时刻不变；重置使旧唤醒失效（持有的旧命令对象始终 `pending/result=None`）且计数归零；重置后新命令按期执行；无轮询下完整“开通备用 → 阻塞备用 → 开通原线”后续命令链收敛；代次守卫的确定性用例；20 轮“下发/提前命令/重置”交错后所有被分离的旧命令均未被执行，且新代次故障倒换成功。连续多轮整套测试均通过、无时序抖动失败。
+- `python3 scripts/selftest_scheduler.py`：**ALL SCHEDULER SELF-TESTS PASSED**。除上述交错外，还包含 3 个业务线程 + 1 个重置线程持续 3 秒的多线程 hammer：无异常、调度线程存活、hammer 后新代次命令仍按时执行。
+- `BASE_URL=http://127.0.0.1:5055 python3 scripts/smoke_scheduler_live.py`（对以 Dockerfile 同款 waitress 命令启动的真实 HTTP 服务）：**SCHEDULER SMOKE PASS**。覆盖 HTTP 下空闲计数稳定、静默窗口（期间不发任何请求，等同于关闭全部网页）证明后台执行、自然 API 序列触发提前唤醒且原长阻塞命令时刻不变、重置后旧命令到期也不再出现/执行且计数保持 0、重置后新命令按期执行、静默等待完整切回链收敛且无环。
+- `python scripts/smoke_live.py` 对同一 waitress 服务：**LIVE SMOKE PASS**，原有端到端倒换/切回脚本无回归。
+- 用 jsdom 加载真实渲染页面并执行真实 `app/static/app.js`：初始计数为 0、空闲态显示“空闲 · 已停止周期检查”、多次 250ms 本地重渲染不会让计数增长、`/api/state` 的新计数与 waiting/idle 状态正确更新、重置载荷把计数刷回 0：**JSDOM UI PASS**。
+- `node --check app/static/app.js` 和 Python 编译检查通过；`docker-compose.yml` 已用 YAML 解析检查。
 
 ## 余项 / 可继续增强
 

@@ -51,11 +51,20 @@ class NetworkEngine:
 
     def __init__(self, now_func: Callable[[], int] = wall_clock_ms) -> None:
         self._lock = threading.RLock()
+        # The condition shares the engine lock.  The scheduler atomically
+        # releases the lock and goes to sleep until the earliest pending
+        # deadline or an explicit notify (new command / reset / stop).
+        self._condition = threading.Condition(self._lock)
         self._now_func = now_func
         self._start_ms = now_func()
         self._id_counter = itertools.count(1)
         self._scheduler_stop = threading.Event()
         self._scheduler_thread: Optional[threading.Thread] = None
+        # Bumped on every reset.  A wake captured with an older generation
+        # must never scan/ execute the reset's new queue.
+        self._scheduler_generation = 0
+        # Background-only due scans in the current ("本轮") generation.
+        self.scheduler_check_count = 0
         self.reset()
 
     # ------------------------------------------------------------------ setup
@@ -86,34 +95,153 @@ class NetworkEngine:
             self.events: list[dict[str, Any]] = []
             self.last_probe: Optional[dict[str, Any]] = None
             self._log_locked("reset", "演练已重置：三条常用链路转发，L41 作为备用链路保持阻塞。")
+            # Invalidate every wake scheduled against the old queue and wake
+            # the scheduler so it parks on the empty new queue immediately.
+            self._scheduler_generation += 1
+            self.scheduler_check_count = 0
+            self._condition.notify_all()
             return self.snapshot_locked()
 
     def start_scheduler(self) -> None:
-        """Start the daemon thread which executes due commands in real time."""
+        """Start the daemon thread which executes due commands in real time.
 
-        if self._scheduler_thread and self._scheduler_thread.is_alive():
-            return
-        self._scheduler_stop = threading.Event()
+        The thread does not poll on a fixed interval: it sleeps until the
+        earliest pending command's deadline and is woken early whenever a
+        command with an earlier deadline is issued.  With an empty queue it
+        blocks indefinitely on the condition, so an idle drill costs no
+        periodic checks.  The thread lives inside the server process, hence
+        closing every browser page does not stop failover execution.
+        """
 
-        def run() -> None:
-            while not self._scheduler_stop.wait(0.05):
-                try:
-                    self.process_due_commands()
-                except Exception as exc:  # pragma: no cover - defensive runtime log
-                    # The scheduler must never die because of one bad command.
-                    with self._lock:
-                        self._log_locked("scheduler-error", f"调度器处理异常：{exc!r}")
+        with self._lock:
+            if self._scheduler_thread is not None and self._scheduler_thread.is_alive():
+                # Re-check the deadline in case state changed without a notify.
+                self._condition.notify_all()
+                return
 
-        thread = threading.Thread(target=run, name="ring-engine-scheduler", daemon=True)
-        self._scheduler_thread = thread
-        thread.start()
+            stop_event = threading.Event()
+            self._scheduler_stop = stop_event
+            thread = threading.Thread(
+                target=self._scheduler_run,
+                args=(stop_event,),
+                name="ring-engine-scheduler",
+                daemon=True,
+            )
+            self._scheduler_thread = thread
+            # Start inside the critical section so concurrent callers can
+            # never observe a not-yet-started handle and spawn a second loop.
+            # The new thread simply blocks on self._lock until we release it.
+            thread.start()
 
     def stop_scheduler(self) -> None:
-        self._scheduler_stop.set()
+        stop_event = self._scheduler_stop
+        stop_event.set()
+        # Break an unbounded idle wait.
+        with self._lock:
+            self._condition.notify_all()
         thread = self._scheduler_thread
         if thread and thread is not threading.current_thread():
             thread.join(timeout=1.0)
         self._scheduler_thread = None
+
+    def _next_due_timeout_seconds_locked(self) -> Optional[float]:
+        """Seconds until the earliest pending deadline; ``None`` if idle.
+
+        Caller must hold ``self._lock``.
+        """
+
+        now_clock = self._clock_ms_locked()
+        earliest_delta_ms: Optional[float] = None
+        for command in self.commands:
+            if command["status"] != "pending":
+                continue
+            delta_ms = float(command["execute_at_clock_ms"]) - float(now_clock)
+            if earliest_delta_ms is None or delta_ms < earliest_delta_ms:
+                earliest_delta_ms = delta_ms
+        if earliest_delta_ms is None:
+            return None
+        return max(0.0, earliest_delta_ms / 1000.0)
+
+    def _scheduler_run(self, stop_event: threading.Event) -> None:
+        """Event-driven scheduler loop (one daemon thread per engine).
+
+        The condition is used with a predicate loop:
+
+        * empty queue -> sleep indefinitely (no checks are counted);
+        * pending commands -> sleep until the earliest deadline, but return
+          early when notify_all() reports a newly issued (possibly earlier)
+          command, a reset or a stop;
+        * a check is counted only when a deadline has actually arrived and
+          the due-command scan is about to run.
+        """
+
+        while not stop_event.is_set():
+            generation = self._scheduler_generation
+            run_check = False
+            try:
+                with self._condition:
+                    while not stop_event.is_set():
+                        # Re-read the generation every pass; a reset that
+                        # woke us simply makes this loop park on the new,
+                        # empty queue without running a stale check.
+                        generation = self._scheduler_generation
+                        timeout_s = self._next_due_timeout_seconds_locked()
+                        if timeout_s is None:
+                            # Idle: block until a command is issued/reset.
+                            self._condition.wait()
+                            continue
+                        if timeout_s <= 0.0:
+                            # Earliest pending command is due now.
+                            run_check = True
+                            break
+                        # Sleep to the earliest deadline; an early notify
+                        # makes us recompute the (possibly shorter) timeout.
+                        self._condition.wait(timeout=timeout_s)
+                    if stop_event.is_set():
+                        return
+                    if run_check:
+                        # Still holding self._lock (the condition's lock):
+                        # generation check + counter + scan are atomic vs
+                        # reset().  A stale token is dropped inside.
+                        self._run_background_check_locked(generation)
+            except Exception as exc:  # pragma: no cover - defensive runtime log
+                # The scheduler must never die because of one bad command.
+                try:
+                    with self._lock:
+                        self._log_locked("scheduler-error", f"调度器处理异常：{exc!r}")
+                except Exception:
+                    pass
+
+    def _run_background_check_locked(self, generation: int) -> bool:
+        """Run one background due scan if ``generation`` is still current.
+
+        Returns ``True`` when the scan ran.  Called with ``self._lock`` held
+        from the scheduler loop; also exposed through
+        :meth:`run_background_check_now` for deterministic self-tests.
+        """
+
+        if generation != self._scheduler_generation:
+            # A reset completed while this wake was sleeping.  Do not scan
+            # the new queue under the old token and never touch old commands.
+            return False
+        self.scheduler_check_count += 1
+        try:
+            self.process_due_commands()
+        except Exception as exc:  # pragma: no cover - defensive runtime log
+            self._log_locked("scheduler-error", f"调度器处理异常：{exc!r}")
+        return True
+
+    def run_background_check_now(self, expected_generation: Optional[int] = None) -> bool:
+        """Manually trigger one background-style check.
+
+        This counts towards ``scheduler_check_count`` and honours the reset
+        generation guard, mirroring what the scheduler thread does after a
+        wake.  Primarily useful for deterministic tests and ops diagnostics.
+        """
+
+        with self._lock:
+            generation = self._scheduler_generation if expected_generation is None else expected_generation
+            return self._run_background_check_locked(generation)
 
     # ------------------------------------------------------------- utilities
 
@@ -278,6 +406,10 @@ class NetworkEngine:
             f"{self._link_name_locked(link_id)} 已下发{action_text}命令，"
             f"将在演练时刻 {execute_at} ms 按原定时限生效。{reason}",
         )
+        # Wake an event-driven scheduler so it can sleep until this (possibly
+        # earlier) deadline instead of waiting out the previous timeout.
+        # The caller holds self._lock, which is the condition's lock.
+        self._condition.notify_all()
         return command
 
     def process_due_commands(self) -> list[dict[str, Any]]:
@@ -592,6 +724,21 @@ class NetworkEngine:
     def snapshot_locked(self) -> dict[str, Any]:
         topology = self.topology_locked()
         pending_count = sum(1 for command in self.commands if command["status"] == "pending")
+        next_timeout_s = self._next_due_timeout_seconds_locked()
+        next_due_in_ms = None if next_timeout_s is None else max(0, int(round(next_timeout_s * 1000)))
+        thread_alive = bool(self._scheduler_thread is not None and self._scheduler_thread.is_alive())
+        check_count = int(self.scheduler_check_count)
+        scheduler_info = {
+            "check_count": check_count,
+            "generation": int(self._scheduler_generation),
+            "running": thread_alive,
+            "pending_command_count": pending_count,
+            "next_due_in_ms": next_due_in_ms,
+            # Idle means the queue is empty: the background thread is parked
+            # and the check counter must stay constant.
+            "idle": pending_count == 0,
+            "wait_mode": "parked" if pending_count == 0 else "deadline",
+        }
         return {
             "clock_ms": self._clock_ms_locked(),
             "switches": [dict(switch) for switch in self.SWITCHES],
@@ -601,6 +748,14 @@ class NetworkEngine:
             "last_probe": dict(self.last_probe) if self.last_probe else None,
             "topology": topology,
             "pending_command_count": pending_count,
+            # Canonical field for the drill-page counter.
+            "scheduler_check_count": check_count,
+            # Compatibility aliases describing the same background counter.
+            "check_count": check_count,
+            "background_check_count": check_count,
+            "due_check_count": check_count,
+            "scheduler_generation": int(self._scheduler_generation),
+            "scheduler": scheduler_info,
         }
 
     def snapshot(self) -> dict[str, Any]:

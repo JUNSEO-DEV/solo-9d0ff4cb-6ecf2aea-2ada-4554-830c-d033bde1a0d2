@@ -55,6 +55,49 @@ code { background: var(--gray-soft); padding: .1rem .35rem; border-radius: 6px; 
 .badge-ok { background: var(--green-soft); color: #166534; border: 1px solid #86efac; }
 .badge-bad { background: var(--red-soft); color: #991b1b; border: 1px solid #fca5a5; }
 
+.scheduler-status {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 7px 12px;
+  border-radius: 12px;
+  background: #eef2ff;
+  border: 1px solid #c7d2fe;
+  color: #312e81;
+  font-size: .82rem;
+  line-height: 1.25;
+  white-space: nowrap;
+}
+.scheduler-mode {
+  font-weight: 800;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.scheduler-mode::before {
+  content: "";
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: #6366f1;
+}
+.scheduler-status[data-mode="idle"] .scheduler-mode::before { background: #94a3b8; }
+.scheduler-status[data-mode="waiting"] .scheduler-mode::before {
+  background: #f59e0b;
+  animation: scheduler-pulse 1.1s ease-in-out infinite;
+}
+.scheduler-status[data-mode="off"] .scheduler-mode::before { background: #dc2626; }
+@keyframes scheduler-pulse { 0%, 100% { opacity: 1; } 50% { opacity: .35; } }
+.scheduler-count-line { color: #3730a3; }
+.scheduler-check-count {
+  display: inline-block;
+  min-width: 1.6em;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+  font-size: .95rem;
+  color: #1e1b4b;
+}
+
 .layout {
   max-width: 1440px;
   margin: 0 auto;

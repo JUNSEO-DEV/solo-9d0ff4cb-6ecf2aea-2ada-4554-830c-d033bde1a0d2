@@ -35,6 +35,9 @@
   const forwardingSummary = document.getElementById("forwarding-summary");
   const clockEl = document.querySelector(".clock");
   const toast = document.getElementById("toast");
+  const checkCountValue = document.getElementById("check-count");
+  const schedulerStatus = document.getElementById("scheduler-status");
+  const schedulerMode = document.getElementById("scheduler-mode");
 
   function escapeHtml(value) {
     return String(value ?? "")
@@ -123,6 +126,34 @@
     const forwarding = state.topology?.forwarding_link_ids || [];
     const components = state.topology?.components?.length ?? "-";
     forwardingSummary.textContent = `实际转发：${forwarding.map((id) => id.toUpperCase()).join("、") || "无"}；连通段：${components}`;
+  }
+
+  function renderSchedulerStatus() {
+    // The counter is server-authoritative: local 250ms re-renders must not
+    // invent checks.  It only changes when /api/state delivers a new value.
+    const rawCount = state.scheduler_check_count ?? state.check_count ?? state.background_check_count ?? state.due_check_count ?? 0;
+    const count = Number(rawCount) || 0;
+    if (checkCountValue && checkCountValue.textContent !== String(count)) {
+      checkCountValue.textContent = String(count);
+    }
+
+    const info = state.scheduler || {};
+    const pending = Number(state.pending_command_count ?? 0);
+    let mode = "idle";
+    let text = "空闲 · 已停止周期检查";
+    if (info.running === false) {
+      mode = "off";
+      text = "后台调度器未运行";
+    } else if (pending > 0 || info.idle === false) {
+      mode = "waiting";
+      if (Number.isFinite(Number(info.next_due_in_ms))) {
+        text = `等待最早命令到期（${(Number(info.next_due_in_ms) / 1000).toFixed(1)}s）`;
+      } else {
+        text = "等待最早命令到期";
+      }
+    }
+    if (schedulerStatus) schedulerStatus.dataset.mode = mode;
+    if (schedulerMode && schedulerMode.textContent !== text) schedulerMode.textContent = text;
   }
 
   function renderTopology() {
@@ -364,6 +395,7 @@
 
   function renderAll() {
     renderBadgeAndClock();
+    renderSchedulerStatus();
     renderTopology();
     renderLinks();
     renderCommands();
